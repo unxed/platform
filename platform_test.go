@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,7 +12,6 @@ import (
 func TestIsHidden(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// 1. Dot-prefixed file should be hidden on all platforms
 	dotFile := filepath.Join(tmpDir, ".hidden_test")
 	os.WriteFile(dotFile, []byte("data"), 0644)
 	fi, err := os.Stat(dotFile)
@@ -23,7 +23,6 @@ func TestIsHidden(t *testing.T) {
 		t.Error("Expected dot-prefixed file to be detected as hidden")
 	}
 
-	// 2. Normal file should not be hidden
 	normalFile := filepath.Join(tmpDir, "normal_test")
 	os.WriteFile(normalFile, []byte("data"), 0644)
 	fi2, err := os.Stat(normalFile)
@@ -61,7 +60,6 @@ func TestLchmod_Lchtimes_Lchown(t *testing.T) {
 	path := filepath.Join(tmpDir, "meta_test.txt")
 	os.WriteFile(path, []byte("data"), 0644)
 
-	// Test Lchmod
 	err := Lchmod(path, 0700)
 	if err != nil {
 		t.Fatalf("Lchmod failed: %v", err)
@@ -75,7 +73,6 @@ func TestLchmod_Lchtimes_Lchown(t *testing.T) {
 		t.Errorf("Expected permissions 0700, got %o", fi.Mode().Perm())
 	}
 
-	// Test Lchtimes
 	newTime := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
 	err = Lchtimes(path, 0, newTime, newTime)
 	if err != nil {
@@ -90,7 +87,6 @@ func TestLchmod_Lchtimes_Lchown(t *testing.T) {
 		t.Errorf("Expected modification time %v, got %v", newTime, fi2.ModTime())
 	}
 
-	// Test Lchown (should not panic; on non-windows it is a syscall, on windows no-op)
 	_ = Lchown(path, os.Getuid(), os.Getgid())
 }
 
@@ -125,7 +121,6 @@ func TestGetHardLinkKey(t *testing.T) {
 
 func TestLookup(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		// Windows uses SID strings, so LookupUser is unsupported in our platform package
 		_, err := LookupUser("Administrator")
 		if err == nil {
 			t.Error("Expected error for LookupUser on Windows")
@@ -133,10 +128,9 @@ func TestLookup(t *testing.T) {
 		return
 	}
 
-	// Test on Unix
 	uid, err := LookupUser("root")
 	if err != nil {
-		t.Skipf("Skipping user lookup test: %v (might be running in an environment without user database)", err)
+		t.Skipf("Skipping user lookup test: %v", err)
 	}
 	if uid != 0 {
 		t.Errorf("Expected UID 0 for root, got %d", uid)
@@ -151,7 +145,7 @@ func TestLookup(t *testing.T) {
 func TestPTY_Lifecycle(t *testing.T) {
 	pty, err := NewPTY()
 	if err != nil {
-		t.Skipf("Skipping PTY lifecycle test: %v (requires a terminal environment/PTY permissions)", err)
+		t.Skipf("Skipping PTY lifecycle test: %v", err)
 	}
 	defer pty.Close()
 
@@ -160,11 +154,110 @@ func TestPTY_Lifecycle(t *testing.T) {
 		t.Fatal("System shell cannot be empty")
 	}
 
-	// Test SetSize does not panic
 	pty.SetSize(80, 24)
 
-	// Test IsBusy initial state
 	if pty.IsBusy() {
 		t.Error("Expected PTY to not be busy initially")
+	}
+}
+
+func TestRedirectStderr(t *testing.T) {
+	oldStderr := os.Stderr
+
+	tmpFile, err := os.CreateTemp("", "stderr_redirect_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpFile.Name())
+	defer tmpFile.Close()
+
+	err = RedirectStderr(tmpFile)
+	if err != nil {
+		t.Fatalf("RedirectStderr failed: %v", err)
+	}
+
+	os.Stderr.WriteString("test_redirection_payload")
+
+	_ = RedirectStderr(oldStderr)
+
+	tmpFile.Seek(0, 0)
+	data, _ := io.ReadAll(tmpFile)
+	if string(data) != "test_redirection_payload" {
+		t.Errorf("Expected redirected stderr to contain 'test_redirection_payload', got %q", string(data))
+	}
+}
+
+func TestCountOpenFDs(t *testing.T) {
+	fds := CountOpenFDs()
+	if runtime.GOOS == "windows" {
+		if fds != -1 {
+			t.Errorf("Expected -1 on Windows, got %d", fds)
+		}
+	} else {
+		if fds <= 0 && fds != -1 {
+			t.Errorf("Expected positive FDs or -1, got %d", fds)
+		}
+	}
+}
+
+func TestXattrs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("xattrs not supported on Windows")
+	}
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "xattr_file.txt")
+	os.WriteFile(path, []byte("data"), 0644)
+
+	err := Lsetxattr(path, "user.test", []byte("val"), 0)
+	if err != nil {
+		t.Skipf("Lsetxattr returned error (unsupported filesystem): %v", err)
+	}
+
+	sz, err := Llistxattr(path, nil)
+	if err != nil {
+		t.Fatalf("Llistxattr size check failed: %v", err)
+	}
+	if sz <= 0 {
+		t.Error("Expected positive size for listed xattrs")
+	}
+
+	buf := make([]byte, sz)
+	_, err = Llistxattr(path, buf)
+	if err != nil {
+		t.Fatalf("Llistxattr read failed: %v", err)
+	}
+
+	szGet, err := Lgetxattr(path, "user.test", nil)
+	if err != nil {
+		t.Fatalf("Lgetxattr size check failed: %v", err)
+	}
+	bufGet := make([]byte, szGet)
+	_, err = Lgetxattr(path, "user.test", bufGet)
+	if err != nil {
+		t.Fatalf("Lgetxattr read failed: %v", err)
+	}
+	if string(bufGet) != "val" {
+		t.Errorf("Expected xattr value 'val', got %q", string(bufGet))
+	}
+}
+
+func TestMknod(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Mknod not supported on Windows")
+	}
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "fifo_dev")
+
+	err := Mknod(path, 0x1000|0600, 0, 0) // S_IFIFO
+	if err != nil {
+		t.Skipf("Mknod failed (restricted/unsupported): %v", err)
+	}
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Error("Expected created node to be a named pipe")
 	}
 }
