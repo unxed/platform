@@ -1,0 +1,185 @@
+//go:build windows
+package platform
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+type PTY struct {
+	mu        sync.Mutex
+	console   windows.Handle
+	inPipe    windows.Handle
+	outPipe   windows.Handle
+	process   *windows.ProcessInformation
+	inWriter  *os.File
+	outReader *os.File
+
+	lastBusyCheck time.Time
+	lastBusyState bool
+}
+
+func NewPTY() (*PTY, error) {
+	var inPipeOur, inPipePty windows.Handle
+	var outPipeOur, outPipePty windows.Handle
+
+	if err := windows.CreatePipe(&inPipePty, &inPipeOur, nil, 0); err != nil {
+		return nil, err
+	}
+	if err := windows.CreatePipe(&outPipeOur, &outPipePty, nil, 0); err != nil {
+		return nil, err
+	}
+
+	var console windows.Handle
+	size := windows.Coord{X: 80, Y: 24}
+	err := windows.CreatePseudoConsole(size, inPipePty, outPipePty, 0, &console)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create pseudo console: %w (requires Windows 10+)", err)
+	}
+
+	windows.CloseHandle(inPipePty)
+	windows.CloseHandle(outPipePty)
+
+	return &PTY{
+		console:   console,
+		inPipe:    inPipeOur,
+		outPipe:   outPipeOur,
+		inWriter:  os.NewFile(uintptr(inPipeOur), "|in"),
+		outReader: os.NewFile(uintptr(outPipeOur), "|out"),
+	}, nil
+}
+
+func (p *PTY) Write(b []byte) (int, error) { return p.inWriter.Write(b) }
+func (p *PTY) Read(b []byte) (int, error)  { return p.outReader.Read(b) }
+
+func (p *PTY) SetSize(cols, rows int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	windows.ResizePseudoConsole(p.console, windows.Coord{X: int16(cols), Y: int16(rows)})
+}
+
+func (p *PTY) Run(name string, args ...string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	cmdLine := windows.StringToUTF16Ptr(name)
+
+	var attrList *windows.ProcThreadAttributeListContainer
+	attrList, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		return err
+	}
+
+	err = attrList.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, unsafe.Pointer(p.console), unsafe.Sizeof(p.console))
+	if err != nil {
+		return err
+	}
+
+	si := &windows.StartupInfoEx{
+		StartupInfo: windows.StartupInfo{
+			Cb:    uint32(unsafe.Sizeof(windows.StartupInfoEx{})),
+			Flags: windows.STARTF_USESTDHANDLES,
+		},
+		ProcThreadAttributeList: attrList.List(),
+	}
+
+	pi := &windows.ProcessInformation{}
+	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT)
+
+	err = windows.CreateProcess(nil, cmdLine, nil, nil, false, flags, nil, nil, &si.StartupInfo, pi)
+	if err != nil {
+		return err
+	}
+
+	p.process = pi
+	return nil
+}
+
+func (p *PTY) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.process != nil {
+		windows.TerminateProcess(p.process.Process, 0)
+		windows.CloseHandle(p.process.Process)
+		windows.CloseHandle(p.process.Thread)
+		p.process = nil
+	}
+	windows.ClosePseudoConsole(p.console)
+	p.inWriter.Close()
+	p.outReader.Close()
+	return nil
+}
+
+func (p *PTY) Wait() error {
+	if p.process == nil {
+		return nil
+	}
+	_, err := windows.WaitForSingleObject(p.process.Process, windows.INFINITE)
+	return err
+}
+
+func (p *PTY) IsBusy() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.process == nil {
+		return false
+	}
+
+	if time.Since(p.lastBusyCheck) < 50*time.Millisecond {
+		return p.lastBusyState
+	}
+
+	var exitCode uint32
+	err := windows.GetExitCodeProcess(p.process.Process, &exitCode)
+	if err != nil || exitCode != 259 {
+		p.lastBusyState = false
+		p.lastBusyCheck = time.Now()
+		return false
+	}
+
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		p.lastBusyState = false
+		p.lastBusyCheck = time.Now()
+		return false
+	}
+	defer windows.CloseHandle(snapshot)
+
+	var pe32 windows.ProcessEntry32
+	pe32.Size = uint32(unsafe.Sizeof(pe32))
+
+	if err := windows.Process32First(snapshot, &pe32); err != nil {
+		p.lastBusyState = false
+		p.lastBusyCheck = time.Now()
+		return false
+	}
+
+	for {
+		if pe32.ParentProcessID == p.process.ProcessId {
+			p.lastBusyState = true
+			p.lastBusyCheck = time.Now()
+			return true
+		}
+		if err := windows.Process32Next(snapshot, &pe32); err != nil {
+			break
+		}
+	}
+
+	p.lastBusyState = false
+	p.lastBusyCheck = time.Now()
+	return false
+}
+
+func getSystemShellOS() string {
+	shell := os.Getenv("COMSPEC")
+	if shell == "" {
+		return "cmd.exe"
+	}
+	return shell
+}
